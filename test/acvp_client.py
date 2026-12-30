@@ -13,25 +13,25 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-def sp800_230_file(mode):
-    """The generated vectors for the SP 800-230 parameter sets."""
-    return f"test/sp800-230/SLH-DSA-{mode}-SP800-230/internalProjection.json"
+# ACVP-Server v1.1.0.44, the first release with the FIPS205-tr1 vectors that
+# cover the SP 800-230 parameter sets (pinned by commit, as tags have moved).
+SP800_230_ACVP_REF = "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
 
 # === ACVP file downloading ===
 
-def download_acvp_files(version="v1.1.0.40"):
+def download_acvp_files(version="v1.1.0.40", revision="FIPS205"):
     """Download ACVP test files for the specified version if not present."""
     base_url = f"https://raw.githubusercontent.com/usnistgov/ACVP-Server/{version}/gen-val/json-files"
 
     # Files we need to download
     files_to_download = [
-        "SLH-DSA-keyGen-FIPS205/prompt.json",
-        "SLH-DSA-keyGen-FIPS205/expectedResults.json",
-        "SLH-DSA-sigGen-FIPS205/prompt.json",
-        "SLH-DSA-sigGen-FIPS205/expectedResults.json",
-        "SLH-DSA-sigVer-FIPS205/prompt.json",
-        "SLH-DSA-sigVer-FIPS205/expectedResults.json",
-        "SLH-DSA-sigVer-FIPS205/internalProjection.json"
+        f"SLH-DSA-keyGen-{revision}/prompt.json",
+        f"SLH-DSA-keyGen-{revision}/expectedResults.json",
+        f"SLH-DSA-sigGen-{revision}/prompt.json",
+        f"SLH-DSA-sigGen-{revision}/expectedResults.json",
+        f"SLH-DSA-sigVer-{revision}/prompt.json",
+        f"SLH-DSA-sigVer-{revision}/expectedResults.json",
+        f"SLH-DSA-sigVer-{revision}/internalProjection.json"
     ]
 
     # Create directory structure
@@ -128,22 +128,6 @@ def slhdsa_load_siggen(req_fn, res_fn):
             siggen_kat += [qt]
     return siggen_kat
 
-def slhdsa_load_local(int_fn):
-    """Load cases from an internalProjection that has no ACVP prompt."""
-    with open(int_fn) as f:
-        data = json.load(f)
-
-    kat = []
-    for tg in data['testGroups']:
-        for qt in tg['tests']:
-            qt['parameterSet'] = tg['parameterSet']
-            if 'signatureInterface' in tg:
-                qt['signatureInterface'] = tg['signatureInterface']
-            if 'preHash' in tg:
-                qt['preHash'] = tg['preHash'] == 'preHash'
-            kat += [qt]
-    return kat
-
 def slhdsa_load_sigver(req_fn, res_fn, int_fn):
     with open(req_fn) as f:
         sigver_req = json.load(f)
@@ -234,6 +218,44 @@ def run_test_kat(test_type, kat, jobs, xbin='./xfips205'):
 
     return passed, failed
 
+def first_per(kat, fields, count):
+    """The first `count` tests of each combination of values of `fields`."""
+    seen = {}
+    selected = []
+    for x in kat:
+        key = tuple(str(x.get(f)) for f in fields)
+        if seen.get(key, 0) < count:
+            seen[key] = seen.get(key, 0) + 1
+            selected += [x]
+    return selected
+
+def load_sp800_230():
+    """The ACVP FIPS205-tr1 cases for the SP 800-230 parameter sets.
+
+    All sigVer cases run. A keyGen or sigGen case costs minutes for these
+    parameter sets, so only two keyGen cases per parameter set and one
+    deterministic and one randomized sigGen case run."""
+    if not download_acvp_files(SP800_230_ACVP_REF, "FIPS205-tr1"):
+        return None
+    json_path = f"test/.acvp-data/{SP800_230_ACVP_REF}/files/"
+    sp800_230 = lambda kat: [x for x in kat
+                             if x['parameterSet'].endswith('-24')]
+
+    keygen_kat = sp800_230(slhdsa_load_keygen(
+        json_path + 'SLH-DSA-keyGen-FIPS205-tr1/prompt.json',
+        json_path + 'SLH-DSA-keyGen-FIPS205-tr1/expectedResults.json'))
+    siggen_kat = sp800_230(slhdsa_load_siggen(
+        json_path + 'SLH-DSA-sigGen-FIPS205-tr1/prompt.json',
+        json_path + 'SLH-DSA-sigGen-FIPS205-tr1/expectedResults.json'))
+    sigver_kat = sp800_230(slhdsa_load_sigver(
+        json_path + 'SLH-DSA-sigVer-FIPS205-tr1/prompt.json',
+        json_path + 'SLH-DSA-sigVer-FIPS205-tr1/expectedResults.json',
+        json_path + 'SLH-DSA-sigVer-FIPS205-tr1/internalProjection.json'))
+
+    return (first_per(keygen_kat, ('parameterSet',), 2),
+            first_per(siggen_kat, ('parameterSet', 'deterministic'), 1),
+            sigver_kat)
+
 def run_and_report(args, keygen_kat, siggen_kat, sigver_kat):
     """Run the loaded KATs and print the summary."""
     total_tests = len(keygen_kat) + len(siggen_kat) + len(sigver_kat)
@@ -272,17 +294,17 @@ def main():
     parser.add_argument("--version", "-v", default="v1.1.0.40",
                        help="ACVP test vector version (default: v1.1.0.40)")
     parser.add_argument("--sp800-230", action="store_true",
-                       help="Run the generated SP 800-230 cases instead of the "
-                            "ACVP ones")
+                       help="Run the ACVP FIPS205-tr1 cases for the SP 800-230 "
+                            "parameter sets instead of the FIPS205 ones")
 
     args = parser.parse_args()
 
     if args.sp800_230:
-        # The only cases for the parameter sets ACVP does not cover.
-        return run_and_report(args,
-                              slhdsa_load_local(sp800_230_file("keyGen")),
-                              slhdsa_load_local(sp800_230_file("sigGen")),
-                              slhdsa_load_local(sp800_230_file("sigVer")))
+        kats = load_sp800_230()
+        if kats is None:
+            print("Failed to download ACVP test files", file=sys.stderr)
+            return 1
+        return run_and_report(args, *kats)
 
     print(f"Using ACVP test vectors version {args.version}", file=sys.stderr)
 
